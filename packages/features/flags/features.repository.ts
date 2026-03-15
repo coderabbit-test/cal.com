@@ -112,6 +112,7 @@ export class FeaturesRepository implements IFeaturesRepository {
   /**
    * Checks if a specific user has access to a feature.
    * Checks both direct user feature assignments and team-based feature access.
+   * Uses row-existence semantics: if a row exists, the feature is enabled.
    * @param userId - The ID of the user to check
    * @param slug - The feature identifier to check
    * @returns Promise<boolean> - True if the user has access to the feature, false otherwise
@@ -145,6 +146,7 @@ export class FeaturesRepository implements IFeaturesRepository {
   /**
    * Checks if a specific user has access to a feature, ignoring hierarchical (parent) teams.
    * Only checks direct user assignments and direct team memberships — does not traverse parents.
+   * Uses row-existence semantics: if a row exists, the feature is enabled.
    * @param userId - The ID of the user to check
    * @param slug - The feature identifier to check
    * @returns Promise<boolean> - True if the user has direct or same-level team access to the feature
@@ -178,6 +180,7 @@ export class FeaturesRepository implements IFeaturesRepository {
 
   /**
    * Private helper method to check if a user belongs to any team that has access to a feature.
+   * Uses row-existence semantics: if a TeamFeatures row exists, the feature is enabled.
    * @param userId - The ID of the user to check
    * @param slug - The feature identifier to check
    * @returns Promise<boolean> - True if the user belongs to a team with the feature, false otherwise
@@ -227,6 +230,7 @@ export class FeaturesRepository implements IFeaturesRepository {
   /**
    * Checks if a user belongs to any direct team that has access to a feature.
    * This version ignores parent/child team relationships — no recursion or hierarchy traversal.
+   * Uses row-existence semantics: if a TeamFeatures row exists, the feature is enabled.
    * @param userId - The ID of the user to check
    * @param slug - The feature identifier to check
    * @returns Promise<boolean> - True if the user belongs to a team with the feature (direct only)
@@ -260,6 +264,7 @@ export class FeaturesRepository implements IFeaturesRepository {
 
   /**
    * Enables a feature for a specific team.
+   * Uses row-existence semantics: creating a row enables the feature.
    * @param teamId - The ID of the team to enable the feature for
    * @param featureId - The feature identifier to enable
    * @param assignedBy - The user or what assigned the feature
@@ -280,7 +285,9 @@ export class FeaturesRepository implements IFeaturesRepository {
           featureId,
           assignedBy,
         },
-        update: {},
+        update: {
+          assignedBy,
+        },
       });
       // Clear cache when features are modified
       this.clearCache();
@@ -291,8 +298,141 @@ export class FeaturesRepository implements IFeaturesRepository {
   }
 
   /**
+   * Sets the enabled status of a feature for a specific user.
+   * Uses row-existence semantics: creates a row to enable, deletes to disable.
+   * @param userId - The ID of the user
+   * @param featureId - The feature identifier
+   * @param enabled - Whether the feature should be enabled
+   * @param assignedBy - The user or what assigned the feature
+   * @returns Promise<void>
+   * @throws Error if the operation fails
+   */
+  async setUserFeatureEnabled(
+    userId: number,
+    featureId: string,
+    enabled: boolean,
+    assignedBy: string
+  ): Promise<void> {
+    try {
+      if (enabled) {
+        // Create or update the row to enable the feature
+        await this.prismaClient.userFeatures.upsert({
+          where: {
+            userId_featureId: {
+              userId,
+              featureId,
+            },
+          },
+          create: {
+            userId,
+            featureId,
+            assignedBy,
+          },
+          update: {
+            assignedBy,
+          },
+        });
+      } else {
+        // Delete the row to disable the feature
+        await this.prismaClient.userFeatures.deleteMany({
+          where: {
+            userId,
+            featureId,
+          },
+        });
+      }
+      this.clearCache();
+    } catch (err) {
+      captureException(err);
+      throw err;
+    }
+  }
+
+  /**
+   * Sets the enabled status of a feature for a specific team.
+   * Uses row-existence semantics: creates a row to enable, deletes to disable.
+   * @param teamId - The ID of the team
+   * @param featureId - The feature identifier
+   * @param enabled - Whether the feature should be enabled
+   * @param assignedBy - The user or what assigned the feature
+   * @returns Promise<void>
+   * @throws Error if the operation fails
+   */
+  async setTeamFeatureEnabled(
+    teamId: number,
+    featureId: string,
+    enabled: boolean,
+    assignedBy: string
+  ): Promise<void> {
+    try {
+      if (enabled) {
+        // Create or update the row to enable the feature
+        await this.prismaClient.teamFeatures.upsert({
+          where: {
+            teamId_featureId: {
+              teamId,
+              featureId,
+            },
+          },
+          create: {
+            teamId,
+            featureId,
+            assignedBy,
+          },
+          update: {
+            assignedBy,
+          },
+        });
+      } else {
+        // Delete the row to disable the feature
+        await this.prismaClient.teamFeatures.deleteMany({
+          where: {
+            teamId,
+            featureId,
+          },
+        });
+      }
+      this.clearCache();
+    } catch (err) {
+      captureException(err);
+      throw err;
+    }
+  }
+
+  /**
+   * Gets the user feature record for a specific user and feature.
+   * @param userId - The ID of the user
+   * @param featureId - The feature identifier
+   * @returns Promise<UserFeatures | null>
+   */
+  async getUserFeature(userId: number, featureId: string) {
+    return this.prismaClient.userFeatures.findFirst({
+      where: {
+        userId,
+        featureId,
+      },
+    });
+  }
+
+  /**
+   * Gets the team feature record for a specific team and feature.
+   * @param teamId - The ID of the team
+   * @param featureId - The feature identifier
+   * @returns Promise<TeamFeatures | null>
+   */
+  async getTeamFeature(teamId: number, featureId: string) {
+    return this.prismaClient.teamFeatures.findFirst({
+      where: {
+        teamId,
+        featureId,
+      },
+    });
+  }
+
+  /**
    * Checks if a team or any of its ancestors has access to a specific feature.
    * Uses a recursive CTE raw SQL query for performance.
+   * Uses row-existence semantics: if a TeamFeatures row exists, the feature is enabled.
    * @param teamId - The ID of the team to start the check from
    * @param featureId - The feature identifier to check
    * @returns Promise<boolean> - True if the team or any ancestor has the feature, false otherwise
@@ -300,7 +440,7 @@ export class FeaturesRepository implements IFeaturesRepository {
    */
   async checkIfTeamHasFeature(teamId: number, featureId: keyof AppFlags): Promise<boolean> {
     try {
-      // Early return if team has feature directly assigned
+      // Early return if team has feature directly assigned (row exists = enabled)
       const teamHasFeature = await this.prismaClient.teamFeatures.findUnique({
         where: {
           teamId_featureId: {
@@ -358,8 +498,11 @@ export class FeaturesRepository implements IFeaturesRepository {
       const isGloballyEnabled = await this.checkIfFeatureIsEnabledGlobally(slug);
       if (!isGloballyEnabled) return [];
 
+      // Row existence = feature enabled for that team
       const rows = await this.prismaClient.teamFeatures.findMany({
-        where: { featureId: slug },
+        where: {
+          featureId: slug,
+        },
         select: { teamId: true },
         orderBy: { teamId: "asc" },
       });
@@ -369,5 +512,47 @@ export class FeaturesRepository implements IFeaturesRepository {
       captureException(err);
       throw err;
     }
+  }
+
+  /**
+   * Gets all user features for a specific user.
+   * @param userId - The ID of the user
+   * @returns Promise<UserFeatures[]>
+   */
+  async getUserFeatures(userId: number) {
+    return this.prismaClient.userFeatures.findMany({
+      where: { userId },
+      include: {
+        feature: {
+          select: {
+            slug: true,
+            enabled: true,
+            description: true,
+            type: true,
+          },
+        },
+      },
+    });
+  }
+
+  /**
+   * Gets all team features for a specific team.
+   * @param teamId - The ID of the team
+   * @returns Promise<TeamFeatures[]>
+   */
+  async getTeamFeaturesWithDetails(teamId: number) {
+    return this.prismaClient.teamFeatures.findMany({
+      where: { teamId },
+      include: {
+        feature: {
+          select: {
+            slug: true,
+            enabled: true,
+            description: true,
+            type: true,
+          },
+        },
+      },
+    });
   }
 }
